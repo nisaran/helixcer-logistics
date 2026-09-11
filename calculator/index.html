@@ -315,6 +315,8 @@ function setLoading(on = true) {
 addBoxBtn.addEventListener('click', () => addBox());
 resetBtn.addEventListener('click', () => {
   if (!confirm('Reset everything?')) return;
+  cancelFreightRequests();
+  setLoading(false);
   originInput.value = ''; destinationInput.value = ''; valueInput.value = '';
   boxes.innerHTML = ''; addBox();
 });
@@ -410,60 +412,62 @@ function validateBoxes() {
   return true;
 }
 
-/* Submit → GAS */
+/* Submit → GAS: independent requests; the existing results layout is retained. */
+let freightRunId = 0;
+let freightControllers = [];
+function cancelFreightRequests() {
+  freightRunId++;
+  freightControllers.forEach(controller => controller.abort());
+  freightControllers = [];
+}
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
-
   const originVal = String(originInput.value).trim();
   const destVal = String(destinationInput.value).trim();
   if (!/^\d{6}$/.test(originVal)) { alert('Origin pincode must be 6 digits.'); return; }
   if (!/^\d{6}$/.test(destVal)) { alert('Destination pincode must be 6 digits.'); return; }
-
-  // Validate boxes first
   if (!validateBoxes()) return;
-
   const rows = Array.from(boxes.querySelectorAll('.box-row'));
   const payloadBoxes = rows.map(r => ({
     length_cm: +(r.querySelector('.length').value || 0),
-    width_cm:  +(r.querySelector('.width').value || 0),
+    width_cm: +(r.querySelector('.width').value || 0),
     height_cm: +(r.querySelector('.height').value || 0),
     weight_per_box_kg: +(r.querySelector('.weight').value || 0),
     box_quantity: +(r.querySelector('.qty').value || 1)
   })).filter(b => b.box_quantity > 0);
-
   if (!payloadBoxes.length) { alert('Please add at least one box.'); return; }
-
-  const payload = {
-    fromPincode: originVal,
-    toPincode: destVal,
-    totalValue: +valueInput.value || 0,
-    boxes: payloadBoxes
-  };
-
+  const payload = { fromPincode: originVal, toPincode: destVal, totalValue: +valueInput.value || 0, boxes: payloadBoxes };
+  cancelFreightRequests();
+  const runId = freightRunId;
+  const current = () => runId === freightRunId;
+  let shell = '', scrolled = false, rendered = false;
+  const fragments = new Map();
   setLoading(true);
   resultArea.innerHTML = '<div style="padding:12px;border:1px solid #eee;border-radius:8px;background:#fff">Calculating…</div>';
-
-  try {
-    const res = await fetch(GAS_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify(payload),
-      redirect: 'follow'
-    });
-
-    const txt = await res.text();
-    let data;
-    try { data = JSON.parse(txt); } catch (err) {
-      resultArea.innerHTML = `<div style="color:#b91c1c;background:#fff0f0;padding:10px;border-radius:8px">Non-JSON response from server.<pre style="white-space:pre-wrap">${txt.replace(/[<>&]/g,c=>({'<' :'&lt;','>' :'&gt;','&' :'&amp;'}[c]))}</pre></div>`;
-      return;
+  async function requestPart(part) {
+    const controller = new AbortController();
+    freightControllers.push(controller);
+    const timer = setTimeout(() => controller.abort(), 45000);
+    try {
+      const res = await fetch(GAS_URL, {
+        method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({ ...payload, ratePart: part }), redirect: 'follow', signal: controller.signal
+      });
+      if (!res.ok) throw new Error('Rates are temporarily unavailable. Please try again.');
+      const data = await res.json();
+      if (!data || !data.ok) throw new Error('Rates are temporarily unavailable. Please try again.');
+      return data;
+    } finally {
+      clearTimeout(timer);
+      freightControllers = freightControllers.filter(item => item !== controller);
     }
-
-    if (!data.ok) {
-      resultArea.innerHTML = `<div style="color:#b91c1c;background:#fff0f0;padding:10px;border-radius:8px">${data.error || 'Server returned an error'}</div>`;
-      return;
-    }
-
-    resultArea.innerHTML = data.html || '<div>No HTML returned</div>';
+  }
+  function renderResults() {
+    if (!current() || !shell || fragments.size === 0) return;
+    resultArea.innerHTML = shell;
+    const tbody = resultArea.querySelector('#resultTable tbody');
+    if (!tbody) return;
+    tbody.innerHTML = Array.from(fragments.entries()).sort((a,b) => a[0]-b[0]).map(entry => entry[1]).join('');
     (function sortTableByTotal() {
       const tables = resultArea.querySelectorAll('table');
       tables.forEach(table => {
@@ -490,16 +494,35 @@ form.addEventListener('submit', async (e) => {
       });
     })();
     makeResultTablesMobileFriendly();
-    resultArea.scrollIntoView({ behavior: 'smooth' });
-  } catch (err) {
-    console.error(err);
-    resultArea.innerHTML = `<div style="color:#b91c1c;background:#fff0f0;padding:10px;border-radius:8px">Network/Server error: ${err.message}</div>`;
-  } finally {
+    rendered = true;
     setLoading(false);
+    if (!scrolled) { resultArea.scrollIntoView({ behavior: 'smooth' }); scrolled = true; }
+  }
+  try {
+    const jobs = [requestPart('summary').then(data => {
+      if (!current()) return;
+      shell = data.html || '';
+      renderResults();
+    })];
+    [1,2,3,4].forEach(part => {
+      jobs.push(requestPart(part).then(data => {
+        if (!current()) return;
+        if (typeof data.rows !== 'string') throw new Error('Rates are temporarily unavailable.');
+        if (data.rows) fragments.set(part, data.rows);
+        renderResults();
+      }));
+    });
+    await Promise.allSettled(jobs);
+    if (current() && !rendered) {
+      resultArea.innerHTML = '<div style="color:#b91c1c;background:#fff0f0;padding:10px;border-radius:8px">Rates are temporarily unavailable for this shipment. Please try again.</div>';
+    }
+  } finally {
+    if (current()) setLoading(false);
   }
 });
 
 /* Convert tables -> mobile cards, highlight TOTAL row as full-width green band */
+let freightResizeBound = false;
 function makeResultTablesMobileFriendly() {
   resultArea.querySelectorAll('table').forEach(table => {
     if (!table.parentElement.classList.contains('table-responsive')) {
@@ -550,7 +573,10 @@ function makeResultTablesMobileFriendly() {
 
   convertIfMobile();
   let resizeTimer;
-  window.addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(convertIfMobile, 150); });
+  if (!freightResizeBound) {
+    window.addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(convertIfMobile, 150); });
+    freightResizeBound = true;
+  }
 }
 
 /* initial one row */
